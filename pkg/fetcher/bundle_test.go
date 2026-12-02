@@ -669,7 +669,7 @@ func TestRegistryTransportDialContextEnforcesDialTimeout(t *testing.T) {
 	conn, err := tr.DialContext(context.Background(), "tcp", "192.0.2.1:80")
 	elapsed := time.Since(start)
 	if conn != nil {
-		conn.Close()
+		require.NoError(t, conn.Close())
 	}
 
 	require.Error(t, err)
