@@ -106,6 +106,13 @@ The secret containing the TLS certificate and private key can be
 automatically created, or created separately from the helm
 installation. The secret must have the name `provider-tls-cert`.
 
+At startup the provider requires a matching `tls.crt` and `tls.key` and a
+leaf certificate within its validity period. It checks the mounted files
+every 30 seconds. New HTTPS connections use the renewed certificate without
+a pod restart. If a reload fails, the provider keeps serving the previous
+pair and retries on the next check. Serving certificate reload works even
+when `provider.tls.updateCABundle` is disabled.
+
 #### GitHub Enterprise domain configuration
 
 If you are running with an enterprise account with a custom `ghe.com`
