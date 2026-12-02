@@ -74,31 +74,43 @@ func refreshLoop(ctx context.Context, tick <-chan time.Time, update func(context
 // If an update is made, it sleeps for 10 seconds to allow Gatekeeper to pick up the changes.
 // UpdateCABundle removes expired certificates to prevent the bundle from growing indefinitely.
 func UpdateCABundle(ctx context.Context, k8sClient dynamic.Interface, bundlePath string) error {
+	_, changed, err := reconcileBundle(ctx, k8sClient, bundlePath)
+	if err != nil || !changed {
+		return err
+	}
+	return waitForPropagation(ctx)
+}
+
+func reconcileBundle(ctx context.Context, k8sClient dynamic.Interface, bundlePath string) (string, bool, error) {
 	provider, err := getProvider(ctx, k8sClient)
 	if err != nil {
-		return fmt.Errorf("failed to get Provider object: %w", err)
+		return "", false, fmt.Errorf("failed to get Provider object: %w", err)
 	}
 
 	caBundle, err := os.ReadFile(bundlePath)
 	if err != nil {
-		return fmt.Errorf("failed to read CA bundle: %w", err)
+		return "", false, fmt.Errorf("failed to read CA bundle: %w", err)
 	}
 
 	newBundle, err := mergeAndEncode(provider.Spec.CABundle, caBundle)
 	if err != nil {
-		return fmt.Errorf("failed to append CA certificates to bundle: %w", err)
+		return "", false, fmt.Errorf("failed to append CA certificates to bundle: %w", err)
 	}
 
 	if provider.Spec.CABundle == newBundle {
 		slog.Info("CA bundle is already up to date, no changes made.")
-		return nil
+		return newBundle, false, nil
 	}
 
 	if err = updateProvider(ctx, k8sClient, provider, newBundle); err != nil {
-		return fmt.Errorf("failed to update Provider object: %w", err)
+		return "", false, fmt.Errorf("failed to update Provider object: %w", err)
 	}
 
 	slog.Info("Successfully updated CA bundle in Provider object.")
+	return newBundle, true, nil
+}
+
+func waitForPropagation(ctx context.Context) error {
 	slog.Info("Sleeping to allow Gatekeeper to pick up the changes",
 		"sleep_time", propagationDelay)
 	timer := time.NewTimer(propagationDelay)

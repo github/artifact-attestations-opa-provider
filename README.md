@@ -113,6 +113,13 @@ a pod restart. If a reload fails, the provider keeps serving the previous
 pair and retries on the next check. Serving certificate reload works even
 when `provider.tls.updateCABundle` is disabled.
 
+With `provider.tls.updateCABundle` enabled, a pair that chains to the same
+trusted root can reload immediately. For a new root, each pod reconciles
+Gatekeeper's `Provider.spec.caBundle` before switching. It waits 10 seconds
+for propagation even if another pod already published the CA, and verifies
+the new serving chain against the published bundle. The wait does not
+confirm that every Gatekeeper replica has observed the change.
+
 #### GitHub Enterprise domain configuration
 
 If you are running with an enterprise account with a custom `ghe.com`

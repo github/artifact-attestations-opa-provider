@@ -14,7 +14,6 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
-	"path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -169,13 +168,16 @@ func main() {
 	// Handle signals gracefully to avoid dropping requests during Pod shutdown
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 
+	var servingTrust *cainjector.ServingTrust
 	if *updateCABundle {
 		client, err := getK8sClient()
 		if err != nil {
 			log.Fatalf("failed to create Kubernetes client: %v", err)
 		}
 
-		if err := cainjector.Start(ctx, client, path.Join(*certsDir, "ca.crt"), *caBundleRefreshInterval); err != nil {
+		bundlePath := filepath.Join(*certsDir, "ca.crt")
+		servingTrust = &cainjector.ServingTrust{Client: client, BundlePath: bundlePath}
+		if err := cainjector.Start(ctx, client, bundlePath, *caBundleRefreshInterval); err != nil {
 			log.Fatalf("failed to start CA bundle updater: %v", err)
 		}
 	}
@@ -194,7 +196,7 @@ func main() {
 		w.WriteHeader(http.StatusOK)
 	})
 
-	tlsConfig, err := servingTLSConfig(ctx, *certsDir)
+	tlsConfig, err := servingTLSConfig(ctx, *certsDir, servingTrust)
 	if err != nil {
 		stop()
 		log.Fatalf("failed to load serving TLS certificate: %v", err)
@@ -314,7 +316,7 @@ func configureRegistryPool(dialKeepAlive, idleConnTimeout time.Duration, maxIdle
 	return nil
 }
 
-func servingTLSConfig(ctx context.Context, dir string) (*tls.Config, error) {
+func servingTLSConfig(ctx context.Context, dir string, trust *cainjector.ServingTrust) (*tls.Config, error) {
 	certFile := filepath.Join(dir, certName)
 	keyFile := filepath.Join(dir, keyName)
 	var current atomic.Pointer[tls.Certificate]
@@ -332,6 +334,11 @@ func servingTLSConfig(ctx context.Context, dir string) (*tls.Config, error) {
 		previous := current.Load()
 		if previous != nil && slices.EqualFunc(previous.Certificate, pair.Certificate, bytes.Equal) {
 			return nil
+		}
+		if trust != nil {
+			if err := trust.Prepare(ctx, &pair); err != nil {
+				return err
+			}
 		}
 		current.Store(&pair)
 		slog.Info("loaded serving TLS certificate",
