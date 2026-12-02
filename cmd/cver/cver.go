@@ -41,7 +41,9 @@ func main() {
 	flag.Parse()
 
 	if *img == "" && *bundleFile == "" {
-		fmt.Println("no image or bundle provided")
+		if _, err := fmt.Println("no image or bundle provided"); err != nil {
+			log.Fatalf("failed to write to stdout: %v", err)
+		}
 		return
 	}
 
@@ -147,6 +149,8 @@ func main() {
 			log.Printf("failed to marshal result: %v", err)
 			continue
 		}
-		fmt.Println(string(j))
+		if _, err := fmt.Println(string(j)); err != nil {
+			log.Fatalf("failed to write verification result: %v", err)
+		}
 	}
 }

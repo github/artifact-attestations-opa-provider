@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -12,9 +14,10 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
-	"path"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -65,8 +68,9 @@ var (
 )
 
 const (
-	certName = "tls.crt"
-	keyName  = "tls.key"
+	certName                   = "tls.crt"
+	keyName                    = "tls.key"
+	servingCertRefreshInterval = 30 * time.Second
 )
 
 type transport struct {
@@ -164,13 +168,16 @@ func main() {
 	// Handle signals gracefully to avoid dropping requests during Pod shutdown
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 
+	var servingTrust *cainjector.ServingTrust
 	if *updateCABundle {
 		client, err := getK8sClient()
 		if err != nil {
 			log.Fatalf("failed to create Kubernetes client: %v", err)
 		}
 
-		if err := cainjector.Start(ctx, client, path.Join(*certsDir, "ca.crt"), *caBundleRefreshInterval); err != nil {
+		bundlePath := filepath.Join(*certsDir, "ca.crt")
+		servingTrust = &cainjector.ServingTrust{Client: client, BundlePath: bundlePath}
+		if err := cainjector.Start(ctx, client, bundlePath, *caBundleRefreshInterval); err != nil {
 			log.Fatalf("failed to start CA bundle updater: %v", err)
 		}
 	}
@@ -189,21 +196,24 @@ func main() {
 		w.WriteHeader(http.StatusOK)
 	})
 
+	tlsConfig, err := servingTLSConfig(ctx, *certsDir, servingTrust)
+	if err != nil {
+		stop()
+		log.Fatalf("failed to load serving TLS certificate: %v", err)
+	}
 	var srv = &http.Server{
 		Addr:              fmt.Sprintf(":%s", *port),
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      10 * time.Second,
 		ReadHeaderTimeout: 10 * time.Second,
 		Handler:           sm,
+		TLSConfig:         tlsConfig,
 	}
-
-	var cf = filepath.Join(*certsDir, certName)
-	var kf = filepath.Join(*certsDir, keyName)
 
 	slog.Info("starting server",
 		"url", srv.Addr)
 
-	if err = run(ctx, srv, cf, kf); err != nil {
+	if err = run(ctx, srv); err != nil {
 		stop()
 		log.Fatalf("failed to start HTTP server: %v", err)
 	}
@@ -306,29 +316,82 @@ func configureRegistryPool(dialKeepAlive, idleConnTimeout time.Duration, maxIdle
 	return nil
 }
 
+func servingTLSConfig(ctx context.Context, dir string, trust *cainjector.ServingTrust) (*tls.Config, error) {
+	certFile := filepath.Join(dir, certName)
+	keyFile := filepath.Join(dir, keyName)
+	var current atomic.Pointer[tls.Certificate]
+
+	reload := func() error {
+		pair, err := tls.LoadX509KeyPair(certFile, keyFile)
+		if err != nil {
+			return err
+		}
+		now := time.Now()
+		if now.Before(pair.Leaf.NotBefore) || now.After(pair.Leaf.NotAfter) {
+			return fmt.Errorf("serving TLS certificate is outside its validity period: %s to %s",
+				pair.Leaf.NotBefore, pair.Leaf.NotAfter)
+		}
+		previous := current.Load()
+		if previous != nil && slices.EqualFunc(previous.Certificate, pair.Certificate, bytes.Equal) {
+			return nil
+		}
+		if trust != nil {
+			if err := trust.Prepare(ctx, &pair); err != nil {
+				return err
+			}
+		}
+		current.Store(&pair)
+		slog.Info("loaded serving TLS certificate",
+			"serial", pair.Leaf.SerialNumber.String(), "not_after", pair.Leaf.NotAfter)
+		return nil
+	}
+	if err := reload(); err != nil {
+		return nil, err
+	}
+
+	// Kubernetes rotates Secret volumes by swapping a symlink. Reopen the paths on each tick.
+	ticker := time.NewTicker(servingCertRefreshInterval)
+	go func() {
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if err := reload(); err != nil {
+					slog.Error("failed to reload serving TLS certificate; keeping previous pair",
+						"error", err)
+				}
+			}
+		}
+	}()
+
+	return &tls.Config{
+		MinVersion: tls.VersionTLS12,
+		GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+			return current.Load(), nil
+		},
+	}, nil
+}
+
 // run starts the HTTP server and blocks until either the context has been cancelled
 // or ListenAndServeTLS returns an error.
-func run(ctx context.Context, srv *http.Server, cf string, kf string) error {
+func run(ctx context.Context, srv *http.Server) error {
 	errChan := make(chan error, 1)
-	defer close(errChan)
-
 	go func() {
-		err := srv.ListenAndServeTLS(cf, kf)
-		if err != nil && !errors.Is(err, http.ErrServerClosed) {
-			errChan <- fmt.Errorf("failed to start server: %w", err)
-		}
+		// Leave the static certificate empty so GetCertificate also handles clients without SNI.
+		errChan <- srv.ListenAndServeTLS("", "")
 	}()
 
 	select {
 	case err := <-errChan:
-		if err != nil {
-			return fmt.Errorf("failed to start server: %w", err)
+		if errors.Is(err, http.ErrServerClosed) {
+			return nil
 		}
+		return err
 	case <-ctx.Done():
-		// Do nothing
+		return nil
 	}
-
-	return nil
 }
 
 // validate intercepts an external data request from OPA Gatekeeper to
